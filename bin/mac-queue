@@ -1,0 +1,556 @@
+#!/usr/bin/python3 -I
+"""Shared, cooperative Mac queue. No worker service and no stored shell commands."""
+
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+ROOT = Path.home() / "Library/Application Support/Codex/mac-queue"
+STATE = ROOT / "queue.json"
+CONFIG = Path.home() / ".config/mac-queue/config.json"
+POLL = 3
+MODES = ("build", "gpu", "quiet")
+DEFAULTS = {
+    "max_builds": 3,
+    "reserve_gb": 6,
+    "min_pct": 15,
+    "stop_below_pct": 0,
+    "monitor_seconds": 4,
+    "large_process_mib": 512,
+    "build_names": [
+        "xcodebuild",
+        "swift-build",
+        "swift-frontend",
+        "swiftc",
+        "clang",
+        "clang++",
+        "cargo",
+        "rustc",
+        "ninja",
+        "make",
+        "cmake",
+        "ld",
+        "metal",
+        "metallib",
+        "xcbuild",
+    ],
+    "test_names": [
+        "xctest",
+        "swift-test",
+        "swift-testing-helper",
+        "pytest",
+        "testmanager",
+        "vitest",
+    ],
+    "test_suffixes": [".xctest", "packagetests"],
+    "model_names": ["llm-tool", "mlx", "textgeneration", "llmtool", "llama", "vllm"],
+    "model_prefixes": [
+        "llama-",
+        "mlx_lm",
+        "mlx_vlm",
+        "mlx-swift",
+        "mlxworker",
+        "ollama_llama_server",
+    ],
+    "large_prefixes": [
+        "python",
+        "ollama",
+        "lm studio",
+        "lmstudio",
+        "mlx",
+        "llm",
+        "llama",
+    ],
+}
+settings = DEFAULTS
+
+
+def configuration():
+    try:
+        overrides = json.loads(CONFIG.read_text())
+    except FileNotFoundError:
+        return DEFAULTS
+    if not isinstance(overrides, dict):
+        raise ValueError("config must be a JSON object")
+    config = DEFAULTS.copy()
+    for key, value in overrides.items():
+        if key not in DEFAULTS:
+            raise ValueError(f"unknown setting: {key}")
+        if isinstance(DEFAULTS[key], list):
+            if not isinstance(value, list) or not all(
+                isinstance(s, str) and s.strip() for s in value
+            ):
+                raise ValueError(f"{key} must be an array of nonempty strings")
+            config[key] = [s.strip().lower() for s in value]
+        else:
+            minimum = 0 if key in ("reserve_gb", "stop_below_pct") else 1
+            if (
+                type(value) is not int
+                or value < minimum
+                or (key.endswith("_pct") and value > 100)
+            ):
+                raise ValueError(f"invalid value for {key}")
+            config[key] = value
+    return config
+
+
+def owner():
+    label = os.getenv("MAC_QUEUE_OWNER") or os.getenv("CODEX_THREAD_ID")
+    if not label:
+        if os.getenv("SSH_CONNECTION"):
+            raise ValueError(
+                "use mac-queue-ssh or specify MAC_QUEUE_OWNER for remote jobs"
+            )
+        label = f"terminal-{os.getsid(0)}"
+    if not re.fullmatch(r"[a-zA-Z0-9_.:@-]{1,128}", label):
+        raise ValueError("invalid owner label")
+    return label
+
+
+def say(s):
+    print("mac-queue:", s, file=sys.stderr, flush=True)
+
+
+def active(ticket):
+    # The wrapper and the foreground command share this open file description.
+    try:
+        with (ROOT / ticket["lease"]).open("rb") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+
+
+@contextlib.contextmanager
+def transaction(write=True):
+    if write:
+        ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    elif not (ROOT / "mutex").exists():
+        yield []
+        return
+    with (ROOT / "mutex").open("a+b" if write else "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+        jobs = json.loads(STATE.read_text()) if STATE.exists() else []
+        for j in jobs[:]:
+            if j["state"] != "held" and not active(j):
+                if j.get("plan"):
+                    j.update(state="held", reason="interrupted, verify before retry")
+                else:
+                    jobs.remove(j)
+        yield jobs
+        if write:
+            tmp = ROOT / "queue.tmp"
+            tmp.write_text(json.dumps(jobs, indent=2) + "\n")
+            os.replace(tmp, STATE)
+            live = {j.get("lease") for j in jobs if j["state"] != "held"}
+            for path in ROOT.glob("lease-*"):
+                if path.name not in live:
+                    path.unlink(missing_ok=True)
+
+
+def read(*args):
+    return subprocess.check_output(
+        args,
+        text=True,
+        timeout=8,
+        env={"LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+    )
+
+
+def memory():
+    pressure = read("/usr/bin/memory_pressure", "-Q")
+    vm = read("/usr/bin/vm_stat")
+
+    def number(pattern, s):
+        m = re.search(pattern, s)
+        if not m:
+            raise RuntimeError("cannot verify available memory")
+        return int(m[1])
+
+    pct = number(r"free percentage:\s*(\d+)%", pressure)
+    page = number(r"page size of (\d+)", vm)
+    # A conservative estimate. Pressure percentage alone is not free RAM.
+    available = page * sum(
+        number(k + r":\s*(\d+)", vm) for k in ("Pages free", "File-backed pages")
+    )
+    return available / 1e9, pct
+
+
+def classify(name, rss_kib):
+    if (
+        name in settings["model_names"]
+        or name.startswith(tuple(settings["model_prefixes"]))
+        or (
+            rss_kib > settings["large_process_mib"] * 1024
+            and name.startswith(tuple(settings["large_prefixes"]))
+        )
+    ):
+        return "model"
+    if name in settings["test_names"] or name.endswith(
+        tuple(settings["test_suffixes"])
+    ):
+        return "test"
+    if name in settings["build_names"]:
+        return "build"
+    return None
+
+
+def processes():
+    rows = read("/bin/ps", "-axo", "pid=,ppid=,rss=,comm=")
+    found = {}
+    for line in rows.splitlines():
+        pid, ppid, rss, exe = line.strip().split(None, 3)
+        name = os.path.basename(exe).lower()
+        kind = classify(name, int(rss))
+        found[int(pid)] = (int(ppid), name, kind)
+    if os.getpid() not in found:
+        raise RuntimeError("process list unavailable")
+    return found
+
+
+def blockers(j, running, procs):
+    # Count build trees once, even if xcodebuild fans out into multiple compilers.
+    builds = {r["pid"] for r in running if r["mode"] == "build"}
+    for pid, (_, name, kind) in procs.items():
+        if not kind:
+            continue
+        if j["mode"] == "quiet" or (kind != "build" and j["mode"] == "gpu"):
+            return f"{kind} process {name} ({pid})"
+        if kind == "build" and j["mode"] == "build":
+            root, p, seen = pid, pid, set()
+            while p in procs and p not in seen:
+                seen.add(p)
+                if p in builds:
+                    root = p
+                    break
+                if procs[p][2] == "build":
+                    root = p
+                p = procs[p][0]
+            builds.add(root)
+    if j["mode"] == "build" and len(builds) >= settings["max_builds"]:
+        return f"{settings['max_builds']} or more build trees active"
+    return ""
+
+
+def reason(j, jobs):
+    running = [r for r in jobs if r["state"] == "running"]
+    waiting = [r for r in jobs if r["state"] == "waiting"]
+    if waiting[0] != j:
+        return "behind " + waiting[0]["id"]
+    for r in running:
+        if "quiet" in (j["mode"], r["mode"]) or j["mode"] == r["mode"] == "gpu":
+            return "waiting for " + r["id"]
+    if (
+        j["mode"] == "build"
+        and sum(r["mode"] == "build" for r in running) >= settings["max_builds"]
+    ):
+        limit = settings["max_builds"]
+        return f"{limit} build{'s' if limit != 1 else ''} active"
+    busy = blockers(j, running, processes())
+    if busy:
+        return busy
+    gb, pct = memory()
+    # Count outstanding reservations conservatively, including loads still starting.
+    required = j["gb"] + settings["reserve_gb"] + sum(r["gb"] for r in running)
+    if pct < j["min_pct"] or gb < required:
+        return f"free + file cache {gb:.1f}/{required} GB, pressure free {pct}/{j['min_pct']}%"
+    return ""
+
+
+def show(jobs):
+    if not jobs:
+        print("Queue empty")
+    for j in sorted(
+        jobs, key=lambda x: ("running", "waiting", "held").index(x["state"])
+    ):
+        since = int((time.time() - j["since"]) / 60)
+        detail = "" if j["state"] == "held" else f" pid {j['pid']} {since}m elapsed"
+        print(
+            f"{j['state']:7} {j['id']} {j['mode']:5} {j['gb']} GB ~{j['minutes']}m {j['name']} [{j['owner']}]{detail}"
+        )
+        if j.get("stop_pct"):
+            print(f"        stop below {j['stop_pct']}% pressure free")
+        if j.get("reason"):
+            print("        " + j["reason"])
+        if j.get("plan"):
+            print("        " + j["plan"])
+
+
+def positive(s):
+    v = int(s)
+    if v < 1:
+        raise argparse.ArgumentTypeError("must be positive")
+    return v
+
+
+def stop_group(child):
+    # Keep the leader unreaped until the last group signal to avoid PID reuse.
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+        time.sleep(2)
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # Darwin can return EPERM after TERM when only a zombie remains.
+        # Never suppress a permission failure for a still-running leader.
+        if child.poll() is None:
+            raise
+    child.wait()
+
+
+def execute(command, lease_fd, key, threshold, oldmask):
+    child = None
+
+    def forward(sig, frame):
+        if child is None:
+            raise SystemExit(128 + sig)
+        if child.returncode is not None:
+            return
+        if threshold:
+            try:
+                os.killpg(child.pid, sig)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                if child.poll() is None:
+                    raise
+        else:
+            child.send_signal(sig)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, forward)
+    os.umask(oldmask)
+    try:
+        child = subprocess.Popen(
+            command,
+            pass_fds=(lease_fd,),
+            start_new_session=bool(threshold),
+            env=dict(os.environ, MAC_QUEUE_JOB=key),
+        )
+        if not threshold:
+            return child.wait()
+        while True:
+            try:
+                return child.wait(timeout=settings["monitor_seconds"])
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                _, pct = memory()
+            except (
+                OSError,
+                RuntimeError,
+                ValueError,
+                subprocess.SubprocessError,
+            ) as exc:
+                say(f"{key} monitor failed: {exc}. Stopping workload")
+                stop_group(child)
+                return 125
+            if pct < threshold:
+                say(f"{key} pressure free {pct}% below {threshold}%. Stopping workload")
+                stop_group(child)
+                return 125
+    finally:
+        os.umask(0o077)
+
+
+def main():
+    global settings
+    os.umask(0o077)
+    p = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Use run MODE --name NAME --gb GB --minutes MIN -- COMMAND [ARGS...]. Hold records a plan only. Run with --claim ID --approved after user approval. Waiting jobs are FIFO. Held plans never block.",
+    )
+    sub = p.add_subparsers(dest="action", required=True)
+    sub.add_parser("status")
+    sub.add_parser("defaults", help="print the complete default JSON configuration")
+    sub.add_parser("config", help="validate and print the effective JSON configuration")
+    sub.add_parser("cancel", help="remove a held or waiting entry").add_argument("id")
+    for op in ("hold", "run"):
+        parser = sub.add_parser(op, allow_abbrev=False)
+        parser.add_argument("mode", choices=MODES)
+        parser.add_argument("--name")
+        parser.add_argument("--gb", type=positive)
+        parser.add_argument("--minutes", type=positive)
+        parser.add_argument("--min-pct", type=positive)
+        parser.add_argument(
+            "--stop-below-pct",
+            type=positive,
+            help="stop job if pressure free falls below this percentage",
+        )
+        if op == "hold":
+            parser.add_argument("--plan", required=True)
+            parser.add_argument("--id")
+        else:
+            parser.add_argument(
+                "--approved",
+                action="store_true",
+                help="quiet runs and held plans require explicit user approval",
+            )
+            parser.add_argument("--claim", metavar="ID")
+            parser.add_argument(
+                "--timeout", type=positive, help="max seconds to wait before starting"
+            )
+    argv = sys.argv[1:]
+    i = argv.index("--") if "--" in argv else len(argv)
+    a = p.parse_args(argv[:i])
+    command = argv[i + 1 :]
+    if command and a.action != "run":
+        p.error("only run accepts a command")
+    if a.action == "defaults":
+        print(json.dumps(DEFAULTS, indent=2))
+        return
+    if a.action == "status":
+        with transaction(False) as jobs:
+            show(jobs)
+        return
+    if a.action == "config":
+        print(json.dumps(configuration(), indent=2))
+        return
+    identity = owner()
+    if a.action == "cancel":
+        with transaction() as jobs:
+            j = next((j for j in jobs if j["id"] == a.id), None)
+            if not j or j["state"] == "running":
+                p.error("no matching held or waiting entry")
+            if j["owner"] != identity:
+                p.error("only the owner can cancel this entry")
+            jobs.remove(j)
+        return
+    settings = configuration()
+    a.min_pct = a.min_pct or settings["min_pct"]
+    stop_pct = max(a.stop_below_pct or 0, settings["stop_below_pct"])
+    if stop_pct > 100:
+        p.error("invalid stop percentage")
+    claim = getattr(a, "claim", None)
+    if a.min_pct > 100:
+        p.error("invalid percentage")
+    if not claim and not (a.name and a.gb and a.minutes):
+        p.error("provide --name, --gb and --minutes")
+    if a.action == "run":
+        if not command:
+            p.error("supply -- COMMAND [ARGS...]")
+        if os.getenv("MAC_QUEUE_JOB"):
+            p.error("nested runs would deadlock")
+        if (claim or a.mode == "quiet") and not a.approved:
+            p.error("obtain explicit user approval before passing --approved")
+        if claim and (a.name or a.gb or a.minutes):
+            p.error("claim uses the stored name, memory and duration")
+        processes()  # Fail before joining the queue if process inspection is denied.
+    key = claim or getattr(a, "id", None) or uuid.uuid4().hex[:10]
+    if not re.fullmatch("[a-zA-Z0-9_-]{1,60}", key):
+        p.error("invalid ID")
+    oldmask = original_mask
+    with transaction() as jobs:
+        j = next((r for r in jobs if r["id"] == key), None)
+        if claim:
+            if (
+                not j
+                or j["state"] != "held"
+                or j["mode"] != a.mode
+                or j["owner"] != identity
+            ):
+                p.error("claim requires a matching held plan, mode and owner")
+            jobs.remove(j)
+            j["min_pct"] = max(a.min_pct, j["min_pct"])
+        elif j or any(r["name"] == a.name for r in jobs):
+            p.error("duplicate ID or name")
+        else:
+            j = dict(
+                id=key,
+                name=a.name,
+                mode=a.mode,
+                gb=a.gb,
+                minutes=a.minutes,
+                owner=identity,
+                min_pct=a.min_pct,
+            )
+        j["stop_pct"] = max(stop_pct, j.get("stop_pct", 0))
+        j["min_pct"] = max(j["min_pct"], j["stop_pct"])
+        jobs.append(j)
+        if a.action == "hold":
+            if not a.plan.strip():
+                p.error("empty plan")
+            j.update(
+                state="held",
+                plan=a.plan,
+                reason="awaiting user approval",
+                since=time.time(),
+            )
+            show([j])
+            return
+        lease = "lease-" + uuid.uuid4().hex
+        fd = (ROOT / lease).open("xb")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        j.update(
+            state="waiting", pid=os.getpid(), since=time.time(), lease=lease, reason=""
+        )
+    say("queued " + key)
+    started = time.monotonic()
+    previous = None
+    while True:
+        with transaction() as jobs:
+            j = next((r for r in jobs if r.get("lease") == lease), None)
+            if not j:
+                say("cancelled " + key)
+                return 125
+            deadline = started + a.timeout if a.timeout else None
+            why = (
+                reason(j, jobs)
+                if deadline is None or time.monotonic() < deadline
+                else ""
+            )
+            # A slow system probe must not start a job after its deadline.
+            if deadline is not None and time.monotonic() >= deadline:
+                if claim:
+                    j.update(state="held", reason="wait timed out")
+                else:
+                    jobs.remove(j)
+                say("wait timed out " + key)
+                return 124
+            if not why:
+                j.update(state="running", since=time.time(), reason="")
+            else:
+                j["reason"] = why
+        if not why:
+            break
+        if why != previous:
+            say(key + " waiting: " + why)
+            previous = why
+        delay = POLL
+        if a.timeout:
+            delay = min(delay, max(0, started + a.timeout - time.monotonic()))
+        time.sleep(delay)
+    say("starting " + key)
+    code = execute(command, fd.fileno(), key, j["stop_pct"], oldmask)
+    with transaction() as jobs:
+        for j in jobs[:]:
+            if j.get("lease") == lease:
+                if code and claim:
+                    j.update(state="held", reason=f"exit {code}, check before retry")
+                else:
+                    jobs.remove(j)
+    say(f"finished {key}, exit {code}")
+    return code if code >= 0 else 128 - code
+
+
+if __name__ == "__main__":
+    original_mask = os.umask(0o077)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+        say(str(e))
+        sys.exit(125)

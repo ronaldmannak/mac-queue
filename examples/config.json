@@ -1,0 +1,8 @@
+{
+  "max_builds": 2,
+  "reserve_gb": 8,
+  "min_pct": 20,
+  "stop_below_pct": 0,
+  "monitor_seconds": 4,
+  "large_process_mib": 768
+}
