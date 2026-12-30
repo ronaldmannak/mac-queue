@@ -256,4 +256,98 @@ def monitor(failure):
 monitor("pressure")
 monitor("probe-error")
 print("low pressure and failed memory probe stop isolated process groups OK")
+# Keep all waiters blocked until their order has been checked.
+(d / "busy").touch()
+check(launch("priority", "--label", "batch", "--low"))
+check(launch("priority", "--owner", "thread-a", "--high"))
+jobs = []
+ids = {}
+for name, flags in [
+    ("slow", ["--label", "batch"]),
+    ("ordinary", ["--priority", "medium"]),
+    ("urgent", []),
+    ("override", ["--label", "batch", "--priority", "high"]),
+    ("late", ["--last"]),
+]:
+    jobs.append(run(name, "gpu", ".1", *flags, "--timeout", "30"))
+    waitfor(f" {name} [thread-a]")
+    ids[name] = next(
+        row.split()[1] for row in status().splitlines() if f" {name} [thread-a]" in row
+    )
+
+
+def order():
+    return [r.split()[6] for r in status().splitlines() if r.startswith("waiting")]
+
+
+original = ["urgent", "override", "ordinary", "slow", "late"]
+assert order() == original, status()
+check(launch("priority", "--label", "batch", "--high"))
+check(launch("priority", "--owner", "thread-a", "--clear"))
+assert order() == original
+assert "Preview only" in check(launch("move", ids["slow"], "--front", "--dry-run"))
+check(launch("move", ids["slow"], "no-such-job", "--front"), 2)
+check(launch("move", ids["slow"], "--after", ids["slow"]), 2)
+check(launch("move", ids["slow"], ids["slow"], "--back"), 2)
+assert order() == original
+check(launch("move", ids["late"], ids["slow"], "--front"))
+assert order() == ["late", "slow", "urgent", "override", "ordinary"]
+check(launch("move", ids["late"], "--back"))
+check(launch("move", ids["slow"], "--last"))
+assert order() == ["urgent", "override", "ordinary", "late", "slow"]
+check(launch("move", ids["urgent"], "--after", ids["slow"]))
+check(launch("move", ids["late"], "--before", ids["override"]))
+check(launch("move", ids["ordinary"], "--priority", "high"))
+expected = ["late", "override", "ordinary", "slow", "urgent"]
+assert order() == expected
+assert [
+    row.split()[-1]
+    for row in status().splitlines()
+    if row.startswith("waiting") and "label=" not in row
+] == ["[high]", "[high]", "[low]"]
+(d / "busy").unlink()
+for job in jobs:
+    check(job)
+assert (d / "starts").read_text().split()[-5:] == expected
+print("priority FIFO, overrides, move operations, preview and execution order OK")
+# Holds keep their rank and still require approval, even when marked high.
+check(
+    launch(
+        "hold",
+        "gpu",
+        "--id",
+        "held-priority",
+        "--label",
+        "batch",
+        "--name",
+        "reserved",
+        "--gb",
+        "1",
+        "--minutes",
+        "1",
+        "--plan",
+        "test",
+    )
+)
+check(launch("priority", "--label", "batch", "--clear"))
+assert "[high] label=batch" in status()
+check(launch("run", "gpu", "--claim", "held-priority", "--", "/usr/bin/true"), 2)
+(d / "busy").touch()
+claimed = launch(
+    "run",
+    "gpu",
+    "--claim",
+    "held-priority",
+    "--approved",
+    "--timeout",
+    "10",
+    "--",
+    "/usr/bin/true",
+)
+waitfor("waiting held-priority")
+assert "[high] label=batch" in status()
+(d / "busy").unlink()
+check(claimed)
+assert "empty" in status()
+print("held priority, approval and claim OK")
 tmp.cleanup()

@@ -9,7 +9,13 @@ import sys
 
 def remote_command(args):
     owner = os.getenv("MAC_QUEUE_OWNER") or os.getenv("CODEX_THREAD_ID")
-    if not owner and args[:1] not in (["status"], ["config"], ["defaults"], ["--help"]):
+    if not owner and args not in (
+        ["status"],
+        ["config"],
+        ["defaults"],
+        ["priority"],
+        ["--help"],
+    ):
         sys.exit("Set a unique MAC_QUEUE_OWNER for this session or use a Codex thread.")
     if owner and not re.fullmatch(r"[a-zA-Z0-9_.:@-]{1,128}", owner):
         sys.exit("Invalid owner label")
@@ -31,7 +37,9 @@ if __name__ == "__main__":
     if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", alias):
         sys.exit("MAC_QUEUE_HOST must be an SSH host alias")
     if len(sys.argv) == 1:
-        sys.exit("usage: mac-queue-ssh {status,config,defaults,hold,run,cancel} ...")
+        sys.exit(
+            "usage: mac-queue-ssh {status,config,defaults,hold,run,cancel,move,priority} ..."
+        )
     os.execvp(
         "ssh", ["ssh", "-o", "BatchMode=yes", "--", alias, remote_command(sys.argv[1:])]
     )

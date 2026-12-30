@@ -2,7 +2,7 @@
 
 Share one Mac across coding agents, worktrees and SSH clients. A foreground Python wrapper orders jobs, checks available memory and avoids overlapping GPU work. It uses the Python standard library and macOS utilities. No background service is required.
 
-For example, three agents can compile while one runs inference if memory allows. When an approved benchmark reaches the front of the line, new builds wait for it to finish.
+For example, three agents can compile while one runs inference if memory allows. Once an approved benchmark starts, all other queued work waits for it to finish.
 
 | Mode | Default concurrency | Use for |
 | --- | --- | --- |
@@ -41,15 +41,39 @@ mac-queue run build --name library --gb 10 --minutes 5 -- swift build -j 4
 mac-queue run gpu --name suite --gb 18 --minutes 8 --timeout 900 -- swift test -j 4
 ```
 
-Choose a unique name, peak memory in whole decimal GB and a duration estimate. The queue considers waiting jobs in strict arrival order. A blocked first job also delays compatible jobs behind it. The wrapper waits in the foreground, prints changes in the reason for waiting to stderr, and returns the command's exit code. Keep the entire process tree in the foreground. Nested runs are rejected. `MAC_QUEUE_JOB` contains the active job ID.
+Choose a unique name, peak memory in whole decimal GB and a duration estimate. Within each priority, jobs wait in arrival order unless moved. A blocked first job also delays compatible jobs behind it. The wrapper waits in the foreground, prints changes in the reason for waiting to stderr, and returns the command's exit code. Keep the entire process tree in the foreground. Nested runs are rejected. `MAC_QUEUE_JOB` contains the active job ID.
 
 - `--minutes` is informational. `--timeout` limits how long to wait for admission in seconds, checked on the polling loop.
 - `status` lists job IDs, owners, estimates, elapsed time, plans and blockers. `cancel ID` removes only your held or waiting entry. It cannot stop a running workload.
 - Queue errors and cancellations use exit 125, wait timeouts use 124 and CLI usage errors use 2. Commands can return these same codes themselves.
 
+### Priorities and manual moves
+
+Jobs run in **high → medium → low** order. Existing commands default to medium. A high-priority job waits for running work and still needs the usual resources and approvals. A steady stream of higher-priority work can delay low jobs indefinitely.
+
+```sh
+mac-queue run build --priority high --name quick-check --gb 5 --minutes 2 -- swift build -j 4
+mac-queue priority --label batch --low
+mac-queue run gpu --label batch --name full-suite --gb 12 --minutes 10 -- swift test -j 4
+mac-queue priority
+mac-queue priority --label batch --clear
+```
+
+Use the same `--label` across conversations and SSH clients. Labels are explicit, case-sensitive and independent of job names. For a thread default, use `mac-queue priority --owner OWNER --high` with the exact owner shown by `status`, including any `ssh:` prefix. Choose `--high`, `--medium`, `--low` or `--clear`. A job's explicit `--priority` wins, followed by its label default, its owner default and finally medium. Changes affect future submissions. A hold keeps its original label and priority unless the claim overrides the priority.
+
+```sh
+mac-queue move ID --priority high --dry-run
+mac-queue move ID --priority high
+mac-queue move ID1 ID2 --before OTHER_ID
+```
+
+`move` accepts waiting IDs in the order given. Use `--priority LEVEL` to join the end of a group, `--front` for first overall, `--back` for the end of medium, or `--last` for the end of low. `--before` and `--after` inherit the target's priority. Add `--dry-run` to preview any move. Running jobs and held plans stay put. Anyone sharing the host account can reorder waiting jobs and set defaults. Cancellation and claims still require the matching owner.
+
+For compatibility, `run --last` means low. Older `last-owners.json` rules are read until the first change saves them in `priorities.json` beside the queue state.
+
 ### Plan an exclusive run
 
-A hold records a plan immediately without reserving capacity. A claim joins the FIFO at claim time. Claims require the same owner and mode. Failure or interruption returns a claimed plan to held status for review.
+A hold records a plan immediately without reserving capacity. A claim joins the end of its priority group at claim time. Claims require the same owner and mode. Failure or interruption returns a claimed plan to held status for review.
 
 ```sh
 mac-queue hold quiet --id latency --name latency-check --gb 24 --minutes 15 \

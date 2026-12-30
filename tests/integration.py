@@ -92,11 +92,35 @@ exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin SSH_CONNECTION=fixture /bin
             'a "quote"; $(echo injected) $HOME',
         )
         self.invoke(self.client, *args, expected=1)
-        self.invoke(self.client, *args, CODEX_THREAD_ID="alpha")
+        self.invoke(
+            self.client, "priority", "--label", "batch", "--low", CODEX_THREAD_ID="beta"
+        )
+        self.invoke(
+            self.client,
+            "priority",
+            "--owner",
+            "ssh:alpha",
+            "--high",
+            CODEX_THREAD_ID="alpha",
+        )
+        self.assertIn("owner:ssh:alpha high", self.invoke(self.client, "priority"))
+        self.invoke(self.client, *args, "--label", "batch", CODEX_THREAD_ID="alpha")
         status = self.invoke(self.client, "status")
         self.assertIn("Case 'one' [ssh:alpha]", status)
         self.assertIn(args[-1], status)
+        self.assertIn("[low] label=batch", status)
+        self.invoke(
+            self.client,
+            "move",
+            "myplan",
+            "--front",
+            CODEX_THREAD_ID="alpha",
+            expected=2,
+        )
         self.invoke(self.client, "cancel", "myplan", CODEX_THREAD_ID="beta", expected=2)
+        self.invoke(self.client, "cancel", "myplan", CODEX_THREAD_ID="alpha")
+        self.invoke(self.client, *args, CODEX_THREAD_ID="alpha")
+        self.assertIn("[high]", self.invoke(self.client, "status"))
         self.invoke(self.client, "cancel", "myplan", CODEX_THREAD_ID="alpha")
         self.invoke(self.client, *args, MAC_QUEUE_OWNER="claude-01")
         self.assertIn("[ssh:claude-01]", self.invoke(self.client, "status"))
@@ -127,6 +151,22 @@ exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin SSH_CONNECTION=fixture /bin
         self.invoke(self.queue, *args, SSH_CONNECTION="fixture", expected=125)
         self.assertIn("[terminal-", self.invoke(self.queue, *args))
         self.invoke(self.queue, "cancel", "plan")
+
+    def test_priority_defaults_and_legacy(self):
+        self.install("host")
+        root = self.home / "Library/Application Support/Codex/mac-queue"
+        root.mkdir(parents=True)
+        (root / "last-owners.json").write_text('["first"]')
+        self.assertIn("owner:first low", self.invoke(self.queue, "priority"))
+        self.invoke(self.queue, "priority", "--label", "quick", "--high")
+        self.assertIn("owner:first low", self.invoke(self.queue, "priority"))
+        self.invoke(self.queue, "priority", "--owner", "first", "--normal")
+        self.assertIn("owner:first medium", self.invoke(self.queue, "priority"))
+        self.invoke(self.queue, "priority", "--owner", "first", "--clear")
+        self.assertNotIn("owner:first", self.invoke(self.queue, "priority"))
+        self.invoke(self.queue, "priority", "--label", "quick", expected=2)
+        self.invoke(self.queue, "priority", "--low", expected=2)
+        self.assertFalse((root / "queue.json").exists())
 
     def test_process_rules(self):
         q = runpy.run_path(str(REPO / "bin/mac-queue"))

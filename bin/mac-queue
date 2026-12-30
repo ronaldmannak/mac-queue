@@ -18,6 +18,7 @@ ROOT = Path.home() / "Library/Application Support/Codex/mac-queue"
 STATE = ROOT / "queue.json"
 CONFIG = Path.home() / ".config/mac-queue/config.json"
 POLL = 3
+LEVELS = ("high", "medium", "low")
 MODES = ("build", "gpu", "quiet")
 DEFAULTS = {
     "max_builds": 3,
@@ -133,14 +134,20 @@ def active(ticket):
 
 
 @contextlib.contextmanager
-def transaction(write=True):
+def locked(write=True):
     if write:
         ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     elif not (ROOT / "mutex").exists():
-        yield []
+        yield
         return
     with (ROOT / "mutex").open("a+b" if write else "rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+        yield
+
+
+@contextlib.contextmanager
+def transaction(write=True):
+    with locked(write):
         jobs = json.loads(STATE.read_text()) if STATE.exists() else []
         for j in jobs[:]:
             if j["state"] != "held" and not active(j):
@@ -268,6 +275,99 @@ def reason(j, jobs):
     return ""
 
 
+def priority_of(job):
+    # Read both legacy low-priority flags and unranked tickets.
+    return job.get("priority", "low" if job.get("last") else "medium")
+
+
+def read_priorities():
+    path = ROOT / "priorities.json"
+    if path.exists():
+        rules = json.loads(path.read_text())
+        if not isinstance(rules, dict) or any(v not in LEVELS for v in rules.values()):
+            raise ValueError("invalid priorities.json")
+        return rules
+    legacy = ROOT / "last-owners.json"
+    if legacy.exists():
+        return {"owner:" + key: "low" for key in json.loads(legacy.read_text())}
+    return {}
+
+
+def priority_command(args, parser):
+    target = args.label or args.owner
+    if (target is None) != (args.level is None):
+        parser.error(
+            "choose a label or owner and a level, or omit both to list defaults"
+        )
+    with locked(write=target is not None):
+        rules = read_priorities()
+        if target is None:
+            if not rules:
+                print("No priority defaults")
+            for key, level in sorted(rules.items()):
+                print(key, level)
+            return
+        key = ("label:" if args.label else "owner:") + target
+        if args.level == "clear":
+            rules.pop(key, None)
+        else:
+            rules[key] = args.level
+        tmp = ROOT / "priorities.tmp"
+        tmp.write_text(json.dumps(rules, sort_keys=True, indent=2) + "\n")
+        os.replace(tmp, ROOT / "priorities.json")
+        print(key, rules.get(key, "cleared"))
+
+
+def default_priority(job):
+    rules = read_priorities()
+    fallback = rules.get("owner:" + job["owner"], "medium")
+    return rules.get("label:" + job.get("label", ""), fallback)
+
+
+def arrange(jobs, ids, *, front=False, level=None, before=None, after=None):
+    """Keep physical waiting order authoritative for existing wrappers."""
+    slots = [i for i, job in enumerate(jobs) if job["state"] == "waiting"]
+    waiting = {jobs[i]["id"]: jobs[i] for i in slots}
+    anchor = before or after
+    if len(set(ids)) != len(ids) or anchor in ids:
+        raise ValueError("duplicate job ID or self-reference")
+    for key in ids + ([anchor] if anchor is not None else []):
+        if key not in waiting:
+            raise ValueError(f"{key!r} is not a waiting job")
+    moved = [waiting.pop(key) for key in ids]
+    rest = list(waiting.values())
+    if anchor is not None:
+        level = priority_of(waiting[anchor])
+        pos = list(waiting).index(anchor) + int(after is not None)
+    elif front:
+        level, pos = "high", 0
+    else:
+        # Insert at the tail of the selected tier, preserving equal-priority FIFO.
+        rank = LEVELS.index(level)
+        pos = next(
+            (i for i, j in enumerate(rest) if LEVELS.index(priority_of(j)) > rank),
+            len(rest),
+        )
+    for job in moved:
+        job["priority"] = level
+        job.pop("last", None)
+    rest[pos:pos] = moved
+    head = rest[0]["id"]
+    for slot, job in zip(slots, rest):
+        jobs[slot] = job
+        if job["id"] != head:
+            job["reason"] = "behind " + head
+        elif job.get("reason", "").startswith("behind "):
+            job["reason"] = ""
+    return rest
+
+
+def identifier(value):
+    if not re.fullmatch(r"[a-zA-Z0-9_.:@-]{1,128}", value):
+        raise argparse.ArgumentTypeError("expected a label or owner ID")
+    return value
+
+
 def show(jobs):
     if not jobs:
         print("Queue empty")
@@ -276,6 +376,9 @@ def show(jobs):
     ):
         since = int((time.time() - j["since"]) / 60)
         detail = "" if j["state"] == "held" else f" pid {j['pid']} {since}m elapsed"
+        detail += f" [{priority_of(j)}]"
+        if j.get("label"):
+            detail += f" label={j['label']}"
         print(
             f"{j['state']:7} {j['id']} {j['mode']:5} {j['gb']} GB ~{j['minutes']}m {j['name']} [{j['owner']}]{detail}"
         )
@@ -370,17 +473,63 @@ def main():
     os.umask(0o077)
     p = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Use run MODE --name NAME --gb GB --minutes MIN -- COMMAND [ARGS...]. Hold records a plan only. Run with --claim ID --approved after user approval. Waiting jobs are FIFO. Held plans never block.",
+        epilog="Use run MODE --name NAME --gb GB --minutes MIN -- COMMAND [ARGS...]. Hold records a plan only. Run with --claim ID --approved after user approval. FIFO within each priority unless moved. Held plans never block.",
     )
     sub = p.add_subparsers(dest="action", required=True)
     sub.add_parser("status")
     sub.add_parser("defaults", help="print the complete default JSON configuration")
     sub.add_parser("config", help="validate and print the effective JSON configuration")
     sub.add_parser("cancel", help="remove a held or waiting entry").add_argument("id")
+    move = sub.add_parser("move", allow_abbrev=False, help="reorder waiting jobs by ID")
+    move.add_argument("ids", nargs="+", metavar="ID")
+    dest = move.add_mutually_exclusive_group(required=True)
+    dest.add_argument("--front", action="store_true", help="first high-priority job")
+    dest.add_argument(
+        "--back",
+        dest="level",
+        action="store_const",
+        const="medium",
+        help="end of the medium group",
+    )
+    dest.add_argument(
+        "--last",
+        dest="level",
+        action="store_const",
+        const="low",
+        help="end of the low group",
+    )
+    dest.add_argument(
+        "--priority", dest="level", choices=LEVELS, help="end of this group"
+    )
+    dest.add_argument(
+        "--before", type=identifier, metavar="ID", help="inherit target priority"
+    )
+    dest.add_argument(
+        "--after", type=identifier, metavar="ID", help="inherit target priority"
+    )
+    move.add_argument("--dry-run", action="store_true", help="preview without saving")
+    priority = sub.add_parser(
+        "priority", allow_abbrev=False, help="list or set defaults"
+    )
+    scope = priority.add_mutually_exclusive_group()
+    scope.add_argument("--label", type=identifier)
+    scope.add_argument("--owner", type=identifier)
+    level = priority.add_mutually_exclusive_group()
+    for value, flags in (
+        ("high", ["--high"]),
+        ("medium", ["--medium", "--normal"]),
+        ("low", ["--low", "--last"]),
+        ("clear", ["--clear"]),
+    ):
+        level.add_argument(*flags, dest="level", action="store_const", const=value)
     for op in ("hold", "run"):
         parser = sub.add_parser(op, allow_abbrev=False)
         parser.add_argument("mode", choices=MODES)
         parser.add_argument("--name")
+        parser.add_argument("--label", type=identifier, help="shared workload label")
+        rank = parser.add_mutually_exclusive_group()
+        rank.add_argument("--priority", choices=LEVELS)
+        rank.add_argument("--last", dest="priority", action="store_const", const="low")
         parser.add_argument("--gb", type=positive)
         parser.add_argument("--minutes", type=positive)
         parser.add_argument("--min-pct", type=positive)
@@ -406,7 +555,7 @@ def main():
     i = argv.index("--") if "--" in argv else len(argv)
     a = p.parse_args(argv[:i])
     command = argv[i + 1 :]
-    if command and a.action != "run":
+    if i < len(argv) and a.action != "run":
         p.error("only run accepts a command")
     if a.action == "defaults":
         print(json.dumps(DEFAULTS, indent=2))
@@ -417,6 +566,26 @@ def main():
         return
     if a.action == "config":
         print(json.dumps(configuration(), indent=2))
+        return
+    if a.action == "priority":
+        priority_command(a, priority)
+        return
+    if a.action == "move":
+        with transaction(write=not a.dry_run) as jobs:
+            try:
+                ordered = arrange(
+                    jobs,
+                    a.ids,
+                    front=a.front,
+                    level=a.level,
+                    before=a.before,
+                    after=a.after,
+                )
+            except ValueError as exc:
+                move.error(str(exc))
+        print("Preview only" if a.dry_run else "Updated waiting order")
+        for n, job in enumerate(ordered, 1):
+            print(f"{n:2}  {job['id']}  [{priority_of(job)}]  {job['name']}")
         return
     identity = owner()
     if a.action == "cancel":
@@ -445,8 +614,8 @@ def main():
             p.error("nested runs would deadlock")
         if (claim or a.mode == "quiet") and not a.approved:
             p.error("obtain explicit user approval before passing --approved")
-        if claim and (a.name or a.gb or a.minutes):
-            p.error("claim uses the stored name, memory and duration")
+        if claim and (a.name or a.gb or a.minutes or a.label):
+            p.error("claim uses the stored name, label, memory and duration")
         processes()  # Fail before joining the queue if process inspection is denied.
     key = claim or getattr(a, "id", None) or uuid.uuid4().hex[:10]
     if not re.fullmatch("[a-zA-Z0-9_-]{1,60}", key):
@@ -476,6 +645,12 @@ def main():
                 owner=identity,
                 min_pct=a.min_pct,
             )
+        if a.label:
+            j["label"] = a.label
+        if a.priority:
+            j["priority"] = a.priority
+        elif not claim or "priority" not in j:
+            j["priority"] = default_priority(j)
         j["stop_pct"] = max(stop_pct, j.get("stop_pct", 0))
         j["min_pct"] = max(j["min_pct"], j["stop_pct"])
         jobs.append(j)
@@ -496,6 +671,7 @@ def main():
         j.update(
             state="waiting", pid=os.getpid(), since=time.time(), lease=lease, reason=""
         )
+        arrange(jobs, [key], level=j["priority"])
     say("queued " + key)
     started = time.monotonic()
     previous = None
