@@ -71,6 +71,30 @@ mac-queue move ID1 ID2 --before OTHER_ID
 
 For compatibility, `run --last` means low. Older `last-owners.json` rules are read until the first change saves them in `priorities.json` beside the queue state.
 
+### Track edits without losing the job ID
+
+The ID identifies the reservation. It stays the same when you edit a job. `status` shows its revision and the time since its last edit, for example `rev 2 updated 3m ago [high]`. Older entries start at revision 1. Only explicit changes count. A dry run previews the proposed revision without saving it. Polling, starting a job and being passed by another job leave the revision alone.
+
+```sh
+mac-queue update ID --minutes 20 --gb 14 --note 'Added a second input'
+mac-queue update ID --priority high
+```
+
+Owners can update the name, estimates, note or priority of a waiting job or held plan. Updating several fields at once counts as one revision. A priority change puts a waiting job at the end of the new group. You can also use `move` to reorder waiting jobs. Only held plans accept a new `--plan`. Running jobs cannot be edited.
+
+The foreground wrapper keeps its original command and arguments. Cancel and resubmit if those need to change. For an intentional input change, record it with `update ID --note 'what changed'`. External file edits alone do not create queue revisions.
+
+### Verify a script before launch
+
+```sh
+mac-queue run gpu --name smoke --gb 8 --minutes 5 \
+  --check-script ./smoke.sh -- /bin/sh ./smoke.sh
+```
+
+`--check-script PATH` records the file's absolute path and SHA-256 on the execution Mac at submission. The wrapper checks the same file again immediately before starting the command. If it changed, disappeared or cannot be read, the wrapper exits 125 without starting the command. A claimed plan goes back to held for review. After reviewing the new file, use `mac-queue update ID --check-script PATH` on the hold and obtain approval again before claiming it. A direct run must be resubmitted.
+
+Only the specified file is checked. The wrapper cannot verify that the command uses that file, check its dependencies or prevent writes after the check. Use an absolute host path over SSH. Script paths, hashes and notes are visible in the queue. Keep sensitive information out of them.
+
 ### Plan an exclusive run
 
 A hold records a plan immediately without reserving capacity. A claim joins the end of its priority group at claim time. Claims require the same owner and mode. Failure or interruption returns a claimed plan to held status for review.

@@ -4,10 +4,12 @@
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -368,6 +370,80 @@ def identifier(value):
     return value
 
 
+def revise(job):
+    job["revision"] = job.get("revision", 1) + 1
+    job["updated_at"] = time.time()
+
+
+def revision_label(job):
+    text = f"rev {job.get('revision', 1)}"
+    if "updated_at" in job:
+        seconds = max(0, int(time.time() - job["updated_at"]))
+        age = f"{seconds}s" if seconds < 60 else f"{seconds // 60}m"
+        text += f" updated {age} ago"
+    return text
+
+
+def script_pin(path):
+    """Keep the path as invoked so retargeting a symlink is detected."""
+    path = Path(path).absolute()
+    digest = hashlib.sha256()
+    # A file replaced by a FIFO must never block the wrapper at launch.
+    with open(
+        path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)
+    ) as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError("expected a regular script file")
+        for block in iter(lambda: f.read(65536), b""):
+            digest.update(block)
+    return {"path": str(path), "sha256": digest.hexdigest()}
+
+
+def check_script(job):
+    pin = job.get("script")
+    if not pin:
+        return ""
+    try:
+        actual = script_pin(pin["path"])
+    except (OSError, ValueError) as exc:
+        return f"cannot verify script: {exc}"
+    if actual != pin:
+        return f"script changed: {pin['path']} (expected {pin['sha256'][:12]}, got {actual['sha256'][:12]})"
+    return ""
+
+
+def update_job(jobs, args, identity, parser, pin):
+    job = next((j for j in jobs if j["id"] == args.id), None)
+    if not job or job["state"] not in ("held", "waiting"):
+        parser.error("no matching held or waiting entry")
+    if job["owner"] != identity:
+        parser.error("only the owner can update this entry")
+    fields = ("name", "gb", "minutes", "plan", "note")
+    changes = {k: getattr(args, k) for k in fields if getattr(args, k) is not None}
+    if any(isinstance(v, str) and not v.strip() for v in changes.values()):
+        parser.error("provide nonempty text")
+    if "name" in changes and any(j is not job and j["name"] == args.name for j in jobs):
+        parser.error("duplicate name")
+    if job["state"] != "held" and (pin or "plan" in changes):
+        parser.error("only a held plan can change its script pin or plan")
+    if pin:
+        changes["script"] = pin
+    if not changes and not args.priority:
+        parser.error("provide at least one change")
+    changed = any(job.get(k) != v for k, v in changes.items())
+    job.update(changes)
+    if args.priority and priority_of(job) != args.priority:
+        if job["state"] == "waiting":
+            arrange(jobs, [job["id"]], level=args.priority)
+        else:
+            job.pop("last", None)
+            job["priority"] = args.priority
+        changed = True
+    if changed:
+        revise(job)
+    return job
+
+
 def show(jobs):
     if not jobs:
         print("Queue empty")
@@ -376,12 +452,18 @@ def show(jobs):
     ):
         since = int((time.time() - j["since"]) / 60)
         detail = "" if j["state"] == "held" else f" pid {j['pid']} {since}m elapsed"
-        detail += f" [{priority_of(j)}]"
+        detail += f" {revision_label(j)} [{priority_of(j)}]"
         if j.get("label"):
             detail += f" label={j['label']}"
         print(
             f"{j['state']:7} {j['id']} {j['mode']:5} {j['gb']} GB ~{j['minutes']}m {j['name']} [{j['owner']}]{detail}"
         )
+        if j.get("note"):
+            print("        note: " + j["note"])
+        if j.get("script"):
+            print(
+                f"        script: {j['script']['path']} (sha256 {j['script']['sha256'][:12]})"
+            )
         if j.get("stop_pct"):
             print(f"        stop below {j['stop_pct']}% pressure free")
         if j.get("reason"):
@@ -480,6 +562,19 @@ def main():
     sub.add_parser("defaults", help="print the complete default JSON configuration")
     sub.add_parser("config", help="validate and print the effective JSON configuration")
     sub.add_parser("cancel", help="remove a held or waiting entry").add_argument("id")
+    update = sub.add_parser(
+        "update", allow_abbrev=False, help="edit your waiting job or held plan"
+    )
+    update.add_argument("id")
+    update.add_argument("--name")
+    update.add_argument("--gb", type=positive)
+    update.add_argument("--minutes", type=positive)
+    update.add_argument("--note", help="describe a task change")
+    update.add_argument("--plan", help="replace the text of a held plan")
+    update.add_argument("--priority", choices=LEVELS)
+    update.add_argument(
+        "--check-script", metavar="PATH", help="pin a reviewed script on a held plan"
+    )
     move = sub.add_parser("move", allow_abbrev=False, help="reorder waiting jobs by ID")
     move.add_argument("ids", nargs="+", metavar="ID")
     dest = move.add_mutually_exclusive_group(required=True)
@@ -526,6 +621,11 @@ def main():
         parser = sub.add_parser(op, allow_abbrev=False)
         parser.add_argument("mode", choices=MODES)
         parser.add_argument("--name")
+        parser.add_argument(
+            "--check-script",
+            metavar="PATH",
+            help="verify this file's SHA-256 again before launch",
+        )
         parser.add_argument("--label", type=identifier, help="shared workload label")
         rank = parser.add_mutually_exclusive_group()
         rank.add_argument("--priority", choices=LEVELS)
@@ -572,6 +672,11 @@ def main():
         return
     if a.action == "move":
         with transaction(write=not a.dry_run) as jobs:
+            before = {
+                j["id"]: (i, priority_of(j))
+                for i, j in enumerate(jobs)
+                if j["state"] == "waiting"
+            }
             try:
                 ordered = arrange(
                     jobs,
@@ -583,11 +688,22 @@ def main():
                 )
             except ValueError as exc:
                 move.error(str(exc))
+            for i, j in enumerate(jobs):
+                if j["id"] in a.ids and (i, priority_of(j)) != before[j["id"]]:
+                    revise(j)
         print("Preview only" if a.dry_run else "Updated waiting order")
         for n, job in enumerate(ordered, 1):
-            print(f"{n:2}  {job['id']}  [{priority_of(job)}]  {job['name']}")
+            print(
+                f"{n:2}  {job['id']}  [{priority_of(job)}]  {job['name']}  {revision_label(job)}"
+            )
         return
     identity = owner()
+    if a.action == "update":
+        pin = script_pin(a.check_script) if a.check_script else None
+        with transaction() as jobs:
+            updated = update_job(jobs, a, identity, update, pin)
+        show([updated])
+        return
     if a.action == "cancel":
         with transaction() as jobs:
             j = next((j for j in jobs if j["id"] == a.id), None)
@@ -620,6 +736,7 @@ def main():
     key = claim or getattr(a, "id", None) or uuid.uuid4().hex[:10]
     if not re.fullmatch("[a-zA-Z0-9_-]{1,60}", key):
         p.error("invalid ID")
+    pin = script_pin(a.check_script) if a.check_script else None
     oldmask = original_mask
     with transaction() as jobs:
         j = next((r for r in jobs if r["id"] == key), None)
@@ -631,6 +748,16 @@ def main():
                 or j["owner"] != identity
             ):
                 p.error("claim requires a matching held plan, mode and owner")
+            original = (
+                priority_of(j),
+                j["min_pct"],
+                j.get("stop_pct", 0),
+                j.get("script"),
+            )
+            if pin and j.get("script") and pin != j["script"]:
+                p.error(
+                    "script pin differs from held plan; review and update the hold first"
+                )
             jobs.remove(j)
             j["min_pct"] = max(a.min_pct, j["min_pct"])
         elif j or any(r["name"] == a.name for r in jobs):
@@ -638,6 +765,7 @@ def main():
         else:
             j = dict(
                 id=key,
+                revision=1,
                 name=a.name,
                 mode=a.mode,
                 gb=a.gb,
@@ -645,6 +773,8 @@ def main():
                 owner=identity,
                 min_pct=a.min_pct,
             )
+        if pin:
+            j["script"] = pin
         if a.label:
             j["label"] = a.label
         if a.priority:
@@ -653,6 +783,13 @@ def main():
             j["priority"] = default_priority(j)
         j["stop_pct"] = max(stop_pct, j.get("stop_pct", 0))
         j["min_pct"] = max(j["min_pct"], j["stop_pct"])
+        if claim and original != (
+            priority_of(j),
+            j["min_pct"],
+            j["stop_pct"],
+            j.get("script"),
+        ):
+            revise(j)
         jobs.append(j)
         if a.action == "hold":
             if not a.plan.strip():
@@ -708,13 +845,22 @@ def main():
         if a.timeout:
             delay = min(delay, max(0, started + a.timeout - time.monotonic()))
         time.sleep(delay)
-    say("starting " + key)
-    code = execute(command, fd.fileno(), key, j["stop_pct"], oldmask)
+    # Verify outside the mutex, once admission has closed the job to edits.
+    failure = check_script(j)
+    if failure:
+        say(f"{key} {failure}; command not started")
+        code = 125
+    else:
+        say(f"starting {key} ({revision_label(j)})")
+        code = execute(command, fd.fileno(), key, j["stop_pct"], oldmask)
     with transaction() as jobs:
         for j in jobs[:]:
             if j.get("lease") == lease:
                 if code and claim:
-                    j.update(state="held", reason=f"exit {code}, check before retry")
+                    j.update(
+                        state="held",
+                        reason=failure or f"exit {code}, check before retry",
+                    )
                 else:
                     jobs.remove(j)
     say(f"finished {key}, exit {code}")

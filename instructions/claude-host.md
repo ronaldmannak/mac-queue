@@ -8,3 +8,4 @@
 - Keep the queue wrapper and all work in the foreground and poll until complete. Never nest or bypass the queue. If it fails, resolve the cause or report it. Check outside workloads and keep workload-specific memory guards. Recheck conditions before each measurement.
 - Generate a unique `MAC_QUEUE_OWNER` with `uuidgen` once per conversation. Pass that same value to every queue invocation, even across separate shell calls.
 - Use the default priority unless the user specifies a priority or workload label. Pass `--priority high|medium|low` or `--label NAME` before `--`. Only reorder jobs or change persistent defaults at the user’s request.
+- A job ID is stable across edits. Check the revision in status. Use `~/.local/bin/mac-queue update ID --note 'what changed'` after intentional input edits. Resubmit if the command changes. For a fixed script, use `--check-script PATH` on submission and review any mismatch before retrying.

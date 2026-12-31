@@ -350,4 +350,108 @@ assert "[high] label=batch" in status()
 check(claimed)
 assert "empty" in status()
 print("held priority, approval and claim OK")
+# Revisions reflect explicit edits, never polling, passive shifts, or previews.
+(d / "busy").touch()
+runner = run("tracked", "gpu", ".1", "--timeout", "20")
+waitfor("test process")
+tracked = status().split()[1]
+assert "rev 1 " in status()
+check(launch("update", tracked, "--gb", "15", CODEX_THREAD_ID="other"), 2)
+check(launch("update", tracked, "--plan", "cannot add approval"), 2)
+check(
+    launch(
+        "update",
+        tracked,
+        "--name",
+        "changed",
+        "--gb",
+        "12",
+        "--minutes",
+        "4",
+        "--note",
+        "new input",
+        "--priority",
+        "low",
+    )
+)
+assert "rev 2 updated" in status() and "12 GB ~4m changed" in status()
+check(launch("update", tracked, "--priority", "low", "--note", "new input"))
+follower = run("later-job", "gpu", ".1", "--timeout", "20")
+waitfor("later-job")
+assert "rev 3 " in check(launch("move", tracked, "--front", "--dry-run"))
+assert "rev 2 " in status()
+check(launch("move", tracked, "--front"))
+check(launch("move", tracked, "--front"))
+rows = [r for r in status().splitlines() if r.startswith("waiting")]
+assert tracked in rows[0] and "rev 3 " in rows[0] and "rev 1 " in rows[1]
+(d / "busy").unlink()
+check(runner)
+check(follower)
+assert (d / "starts").read_text().split()[-2:] == ["tracked", "later-job"]
+print("stable tickets, owner checks, priority changes, preview and no-op revisions OK")
+
+# Script pins survive a hold, queue changes, failed admission, and reviewed retry.
+script = d / "script with spaces.sh"
+marker = d / "script-ran"
+script.write_text('echo original > "$1"\n')
+check(
+    launch(
+        "hold",
+        "gpu",
+        "--id",
+        "pinned",
+        "--name",
+        "check-pin",
+        "--plan",
+        "test",
+        "--gb",
+        "1",
+        "--minutes",
+        "1",
+        "--check-script",
+        str(script),
+    )
+)
+claim = ("run", "gpu", "--claim", "pinned", "--approved", "--timeout", "10")
+command = ("--", "/bin/sh", str(script), str(marker))
+(d / "busy").touch()
+pending = launch(*claim, *command)
+waitfor("test process")
+script.write_text('echo changed > "$1"\n')
+check(launch("update", "pinned", "--check-script", str(script)), 2)
+(d / "busy").unlink()
+check(pending, 125)
+assert "held" in status() and "script changed" in status() and not marker.exists()
+check(launch(*claim, "--check-script", str(script), *command), 2)
+updated = check(
+    launch("update", "pinned", "--plan", "reviewed", "--check-script", str(script))
+)
+assert "rev 2 " in updated and "sha256" in updated
+check(launch(*claim, *command))
+assert marker.read_text().strip() == "changed"
+marker.unlink()
+(d / "busy").touch()
+pending = launch(
+    "run",
+    "gpu",
+    "--name",
+    "missing-script",
+    "--gb",
+    "1",
+    "--minutes",
+    "1",
+    "--timeout",
+    "10",
+    "--check-script",
+    str(script),
+    "--",
+    "/usr/bin/touch",
+    str(marker),
+)
+waitfor("test process")
+script.unlink()
+(d / "busy").unlink()
+check(pending, 125)
+assert "empty" in status() and not marker.exists()
+print("changed and missing scripts rejected, reviewed hold retry OK")
 tmp.cleanup()

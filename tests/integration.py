@@ -109,6 +109,21 @@ exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin SSH_CONNECTION=fixture /bin
         self.assertIn("Case 'one' [ssh:alpha]", status)
         self.assertIn(args[-1], status)
         self.assertIn("[low] label=batch", status)
+        edit = (
+            "update",
+            "myplan",
+            "--note",
+            "don't expand $HOME",
+            "--priority",
+            "medium",
+        )
+        self.invoke(self.client, *edit, CODEX_THREAD_ID="beta", expected=2)
+        self.assertIn("rev 1", self.invoke(self.client, "status"))
+        self.invoke(self.client, *edit, CODEX_THREAD_ID="alpha")
+        status = self.invoke(self.client, "status")
+        self.assertIn("rev 2 updated", status)
+        self.assertIn("[medium] label=batch", status)
+        self.assertIn("don't expand $HOME", status)
         self.invoke(
             self.client,
             "move",

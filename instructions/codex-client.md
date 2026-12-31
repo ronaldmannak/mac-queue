@@ -7,3 +7,4 @@
 - Timed benchmarks require specific user approval before using `quiet` with `--approved`. Never bypass the queue, start a second copy after a disconnect without checking status, or silently fall back to local execution.
 - Use the current `CODEX_THREAD_ID` as the owner. If unavailable, choose a unique `MAC_QUEUE_OWNER` and reuse it for this thread only.
 - Use the default priority unless the user specifies a priority or workload label. Pass `--priority high|medium|low` or `--label NAME` before `--`. Only reorder jobs or change persistent defaults at the user’s request.
+- A job ID is stable across edits. Check the revision in status. Use `~/.local/bin/mac-queue-ssh update ID --note 'what changed'` after intentional input edits. Resubmit if the command changes. For a fixed script, use `--check-script PATH` on submission and review any mismatch before retrying.
