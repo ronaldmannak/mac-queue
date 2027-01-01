@@ -71,6 +71,30 @@ mac-queue move ID1 ID2 --before OTHER_ID
 
 For compatibility, `run --last` means low. Older `last-owners.json` rules are read until the first change saves them in `priorities.json` beside the queue state.
 
+### Track edits without losing the job ID
+
+The ID identifies the reservation. It stays the same when you edit a job. `status` shows its revision and the time since its last edit, for example `rev 2 updated 3m ago [high]`. Older entries start at revision 1. Only explicit changes count. A dry run previews the proposed revision without saving it. Polling, starting a job and being passed by another job leave the revision alone.
+
+```sh
+mac-queue update ID --minutes 20 --gb 14 --note 'Added a second input'
+mac-queue update ID --priority high
+```
+
+Owners can update the name, estimates, note or priority of a waiting job or held plan. Updating several fields at once counts as one revision. A priority change puts a waiting job at the end of the new group. You can also use `move` to reorder waiting jobs. Only held plans accept a new `--plan`. Running jobs cannot be edited.
+
+The foreground wrapper keeps its original command and arguments. Cancel and resubmit if those need to change. For an intentional input change, record it with `update ID --note 'what changed'`. External file edits alone do not create queue revisions.
+
+### Verify a script before launch
+
+```sh
+mac-queue run gpu --name smoke --gb 8 --minutes 5 \
+  --check-script ./smoke.sh -- /bin/sh ./smoke.sh
+```
+
+`--check-script PATH` records the file's absolute path and SHA-256 on the execution Mac at submission. The wrapper checks the same file again immediately before starting the command. If it changed, disappeared or cannot be read, the wrapper exits 125 without starting the command. A claimed plan goes back to held for review. After reviewing the new file, use `mac-queue update ID --check-script PATH` on the hold and obtain approval again before claiming it. A direct run must be resubmitted.
+
+Only the specified file is checked. The wrapper cannot verify that the command uses that file, check its dependencies or prevent writes after the check. Use an absolute host path over SSH. Script paths, hashes and notes are visible in the queue. Keep sensitive information out of them.
+
 ### Plan an exclusive run
 
 A hold records a plan immediately without reserving capacity. A claim joins the end of its priority group at claim time. Claims require the same owner and mode. Failure or interruption returns a claimed plan to held status for review.
@@ -87,6 +111,31 @@ mac-queue run quiet --claim latency --approved -- ./benchmark
 ```
 
 Direct quiet runs also require `--approved`. The flag records the caller's assertion of approval. The queue cannot independently verify consent or match a command to free-text plans.
+
+### Approve held plans from another thread
+
+Review the IDs, owners, revisions, plans and prerequisites in `mac-queue status`. Only after the user explicitly approves the listed work, record that decision on the host or via `mac-queue-ssh`. For example, if both plans are at revision 1, use
+
+```sh
+mac-queue approve latency throughput --revision 1
+mac-queue status
+```
+
+The batch succeeds only if every ID is held and matches the optional revision. Approving the same revision again preserves its original approval. Status shows the approving session and time. Approved holds still use no capacity. The owner must check prerequisites and claim each job. The queue cannot wake a sleeping agent.
+
+The owner can check once with `mac-queue approval latency` or wait in the foreground. This example assumes prerequisites have passed. The approval ID ties the claim to the exact decision observed by the owner.
+
+```sh
+if token=$(mac-queue approval latency --revision 1 --wait 600); then
+  mac-queue run quiet --claim latency --approved --approval-id "$token" -- ./benchmark
+fi
+```
+
+`approval` prints the current approval ID and exits 0 on success. It exits 1 if approval is pending or the wait times out, and 2 if the hold is missing, claimed, replaced during the wait or at a different revision. Use the same SSH helper for both commands when working remotely.
+
+Use `mac-queue revoke latency` to withdraw an unclaimed approval. Edits to the held plan invalidate it. Only the original owner can claim, and normal admission checks still apply. Existing claims using just `--approved` also consume the current decision. Once a centrally approved hold is revoked, edited or returned after an unsuccessful claim, it needs a fresh `approve`. A claim consumes approval when it enters the queue. Revocation cannot stop waiting or running jobs.
+
+The queue trusts sessions sharing the host account to record actual user decisions. Owner labels and approval IDs serve only to coordinate these sessions.
 
 ## Use a second machine
 

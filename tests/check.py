@@ -62,17 +62,17 @@ def run(name, mode="gpu", secs=".4", *extra):
     )
 
 
-def hold():
+def hold(key="slot", name="bench"):
     check(
         launch(
             "hold",
             "quiet",
             "--id",
-            "slot",
+            key,
             "--plan",
             "check",
             "--name",
-            "bench",
+            name,
             "--gb",
             "10",
             "--minutes",
@@ -350,4 +350,156 @@ assert "[high] label=batch" in status()
 check(claimed)
 assert "empty" in status()
 print("held priority, approval and claim OK")
+# Revisions reflect explicit edits, never polling, passive shifts, or previews.
+(d / "busy").touch()
+runner = run("tracked", "gpu", ".1", "--timeout", "20")
+waitfor("test process")
+tracked = status().split()[1]
+assert "rev 1 " in status()
+check(launch("update", tracked, "--gb", "15", CODEX_THREAD_ID="other"), 2)
+check(launch("update", tracked, "--plan", "cannot add approval"), 2)
+check(
+    launch(
+        "update",
+        tracked,
+        "--name",
+        "changed",
+        "--gb",
+        "12",
+        "--minutes",
+        "4",
+        "--note",
+        "new input",
+        "--priority",
+        "low",
+    )
+)
+assert "rev 2 updated" in status() and "12 GB ~4m changed" in status()
+check(launch("update", tracked, "--priority", "low", "--note", "new input"))
+follower = run("later-job", "gpu", ".1", "--timeout", "20")
+waitfor("later-job")
+assert "rev 3 " in check(launch("move", tracked, "--front", "--dry-run"))
+assert "rev 2 " in status()
+check(launch("move", tracked, "--front"))
+check(launch("move", tracked, "--front"))
+rows = [r for r in status().splitlines() if r.startswith("waiting")]
+assert tracked in rows[0] and "rev 3 " in rows[0] and "rev 1 " in rows[1]
+(d / "busy").unlink()
+check(runner)
+check(follower)
+assert (d / "starts").read_text().split()[-2:] == ["tracked", "later-job"]
+print("stable tickets, owner checks, priority changes, preview and no-op revisions OK")
+
+# Script pins survive a hold, queue changes, failed admission, and reviewed retry.
+script = d / "script with spaces.sh"
+marker = d / "script-ran"
+script.write_text('echo original > "$1"\n')
+check(
+    launch(
+        "hold",
+        "gpu",
+        "--id",
+        "pinned",
+        "--name",
+        "check-pin",
+        "--plan",
+        "test",
+        "--gb",
+        "1",
+        "--minutes",
+        "1",
+        "--check-script",
+        str(script),
+    )
+)
+claim = ("run", "gpu", "--claim", "pinned", "--approved", "--timeout", "10")
+command = ("--", "/bin/sh", str(script), str(marker))
+(d / "busy").touch()
+pending = launch(*claim, *command)
+waitfor("test process")
+script.write_text('echo changed > "$1"\n')
+check(launch("update", "pinned", "--check-script", str(script)), 2)
+(d / "busy").unlink()
+check(pending, 125)
+assert "held" in status() and "script changed" in status() and not marker.exists()
+check(launch(*claim, "--check-script", str(script), *command), 2)
+updated = check(
+    launch("update", "pinned", "--plan", "reviewed", "--check-script", str(script))
+)
+assert "rev 2 " in updated and "sha256" in updated
+check(launch(*claim, *command))
+assert marker.read_text().strip() == "changed"
+marker.unlink()
+(d / "busy").touch()
+pending = launch(
+    "run",
+    "gpu",
+    "--name",
+    "missing-script",
+    "--gb",
+    "1",
+    "--minutes",
+    "1",
+    "--timeout",
+    "10",
+    "--check-script",
+    str(script),
+    "--",
+    "/usr/bin/touch",
+    str(marker),
+)
+waitfor("test process")
+script.unlink()
+(d / "busy").unlink()
+check(pending, 125)
+assert "empty" in status() and not marker.exists()
+print("changed and missing scripts rejected, reviewed hold retry OK")
+# Central approval does not confer ownership.
+hold()
+hold("second", "other")
+central = dict(CODEX_THREAD_ID="coordinator")
+claim = ("run", "quiet", "--claim", "slot", "--approved")
+cmd = ("--", "/usr/bin/true")
+check(launch("approve", "slot", "missing", **central), 2)
+check(launch("approve", "slot", "--revision", "2", **central), 2)
+check(launch("approval", "slot"), 1)
+watcher = launch("approval", "slot", "--wait", "5", "--revision", "1")
+check(launch("approve", "slot", "second", "--revision", "1", **central))
+token = check(watcher).strip()
+assert token and status().count("approved by coordinator") == 2
+check(launch("approve", "slot"))
+assert token == check(launch("approval", "slot")).strip()
+check(launch(*claim, "--approval-id", token, *cmd, **central), 2)
+check(launch(*claim[:-1], "--approval-id", token, *cmd), 2)
+check(launch(*claim, "--priority", "high", *cmd), 2)
+check(launch("revoke", "slot", **central))
+check(launch("revoke", "second", "slot", **central), 2)
+assert check(launch("approval", "second")).strip()
+check(launch(*claim, *cmd), 2)
+check(launch("approve", "slot", **central))
+check(launch(*claim, "--approval-id", token, *cmd), 2)
+check(launch("update", "slot", "--plan", "check"))
+assert check(launch("approval", "slot")).strip()
+check(launch("update", "slot", "--plan", "different run"))
+check(launch("approval", "slot", "--revision", "1"), 2)
+check(launch("approval", "slot"), 1)
+check(launch(*claim, *cmd), 2)
+check(launch("approve", "slot", "--revision", "2", **central))
+token = check(launch("approval", "slot")).strip()
+check(launch(*claim, "--approval-id", token, "--", "/usr/bin/false"), 1)
+check(launch("approval", "slot", "--wait", "1"), 1)
+check(launch(*claim, *cmd), 2)
+check(launch("approve", "slot", **central))
+token = check(launch("approval", "slot")).strip()
+(d / "busy").touch()
+pending = launch(*claim, "--approval-id", token, *cmd)
+waitfor("test process")
+check(launch("approve", "slot", **central), 2)
+check(launch("revoke", "slot", **central), 2)
+check(launch(*claim, "--approval-id", token, *cmd), 2)
+(d / "busy").unlink()
+check(pending)
+check(launch("run", "quiet", "--claim", "second", "--approved", *cmd))
+assert "empty" in status()
+print("central batch approval, owner claims, revisions, revocation and single use OK")
 tmp.cleanup()
