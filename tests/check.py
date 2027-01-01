@@ -62,17 +62,17 @@ def run(name, mode="gpu", secs=".4", *extra):
     )
 
 
-def hold():
+def hold(key="slot", name="bench"):
     check(
         launch(
             "hold",
             "quiet",
             "--id",
-            "slot",
+            key,
             "--plan",
             "check",
             "--name",
-            "bench",
+            name,
             "--gb",
             "10",
             "--minutes",
@@ -454,4 +454,52 @@ script.unlink()
 check(pending, 125)
 assert "empty" in status() and not marker.exists()
 print("changed and missing scripts rejected, reviewed hold retry OK")
+# Central approval does not confer ownership.
+hold()
+hold("second", "other")
+central = dict(CODEX_THREAD_ID="coordinator")
+claim = ("run", "quiet", "--claim", "slot", "--approved")
+cmd = ("--", "/usr/bin/true")
+check(launch("approve", "slot", "missing", **central), 2)
+check(launch("approve", "slot", "--revision", "2", **central), 2)
+check(launch("approval", "slot"), 1)
+watcher = launch("approval", "slot", "--wait", "5", "--revision", "1")
+check(launch("approve", "slot", "second", "--revision", "1", **central))
+token = check(watcher).strip()
+assert token and status().count("approved by coordinator") == 2
+check(launch("approve", "slot"))
+assert token == check(launch("approval", "slot")).strip()
+check(launch(*claim, "--approval-id", token, *cmd, **central), 2)
+check(launch(*claim[:-1], "--approval-id", token, *cmd), 2)
+check(launch(*claim, "--priority", "high", *cmd), 2)
+check(launch("revoke", "slot", **central))
+check(launch("revoke", "second", "slot", **central), 2)
+assert check(launch("approval", "second")).strip()
+check(launch(*claim, *cmd), 2)
+check(launch("approve", "slot", **central))
+check(launch(*claim, "--approval-id", token, *cmd), 2)
+check(launch("update", "slot", "--plan", "check"))
+assert check(launch("approval", "slot")).strip()
+check(launch("update", "slot", "--plan", "different run"))
+check(launch("approval", "slot", "--revision", "1"), 2)
+check(launch("approval", "slot"), 1)
+check(launch(*claim, *cmd), 2)
+check(launch("approve", "slot", "--revision", "2", **central))
+token = check(launch("approval", "slot")).strip()
+check(launch(*claim, "--approval-id", token, "--", "/usr/bin/false"), 1)
+check(launch("approval", "slot", "--wait", "1"), 1)
+check(launch(*claim, *cmd), 2)
+check(launch("approve", "slot", **central))
+token = check(launch("approval", "slot")).strip()
+(d / "busy").touch()
+pending = launch(*claim, "--approval-id", token, *cmd)
+waitfor("test process")
+check(launch("approve", "slot", **central), 2)
+check(launch("revoke", "slot", **central), 2)
+check(launch(*claim, "--approval-id", token, *cmd), 2)
+(d / "busy").unlink()
+check(pending)
+check(launch("run", "quiet", "--claim", "second", "--approved", *cmd))
+assert "empty" in status()
+print("central batch approval, owner claims, revisions, revocation and single use OK")
 tmp.cleanup()

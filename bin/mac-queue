@@ -371,6 +371,9 @@ def identifier(value):
 
 
 def revise(job):
+    if job["state"] == "held" and job.get("approval"):
+        job["approval"] = None
+        job["reason"] = "plan changed, awaiting fresh user approval"
     job["revision"] = job.get("revision", 1) + 1
     job["updated_at"] = time.time()
 
@@ -444,6 +447,66 @@ def update_job(jobs, args, identity, parser, pin):
     return job
 
 
+def held_plan(jobs, key, revision, parser):
+    job = next((j for j in jobs if j["id"] == key), None)
+    if not job or job["state"] != "held":
+        parser.error(f"{key} is not held")
+    if revision is not None and revision != job.get("revision", 1):
+        parser.error(f"{key} revision changed, review the plan again")
+    return job
+
+
+def current_approval(job):
+    grant = job.get("approval")
+    if grant and grant["revision"] == job.get("revision", 1):
+        return grant
+    return None
+
+
+def decide(args, identity, parser):
+    if len(set(args.ids)) != len(args.ids):
+        parser.error("duplicate ID")
+    with transaction() as jobs:
+        plans = [held_plan(jobs, key, args.revision, parser) for key in args.ids]
+        for job in plans:
+            if args.action == "approve":
+                if not current_approval(job):
+                    job["approval"] = dict(
+                        id=uuid.uuid4().hex,
+                        by=identity,
+                        at=time.time(),
+                        revision=job.get("revision", 1),
+                    )
+                job["reason"] = "approved, awaiting owner claim"
+            else:
+                if not current_approval(job):
+                    parser.error(f"{job['id']} has no current approval")
+                job["approval"] = None
+                job["reason"] = f"approval revoked by {identity}"
+    show(plans)
+
+
+def approval(args, parser):
+    deadline = time.monotonic() + args.wait
+    original = None
+    while True:
+        with transaction(False) as jobs:
+            job = held_plan(jobs, args.id, args.revision, parser)
+            snapshot = (job["owner"], job["since"], job.get("revision", 1))
+            if original is not None and original != snapshot:
+                parser.error("hold changed while waiting, review the plan again")
+            original = snapshot
+            grant = current_approval(job)
+            if grant:
+                print(grant["id"])
+                return 0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            say(f"{args.id} has no current approval")
+            return 1
+        time.sleep(min(POLL, remaining))
+
+
 def show(jobs):
     if not jobs:
         print("Queue empty")
@@ -466,10 +529,17 @@ def show(jobs):
             )
         if j.get("stop_pct"):
             print(f"        stop below {j['stop_pct']}% pressure free")
-        if j.get("reason"):
+        grant = current_approval(j) if j["state"] == "held" else None
+        if grant:
+            when = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(grant["at"]))
+            print(f"        approved by {grant['by']} at {when}, awaiting owner claim")
+        elif j.get("reason"):
             print("        " + j["reason"])
         if j.get("plan"):
-            print("        " + j["plan"])
+            plan = j["plan"]
+            if grant or j["state"] != "held":
+                plan = plan.removeprefix("Pending explicit approval. ")
+            print("        " + plan)
 
 
 def positive(s):
@@ -562,6 +632,22 @@ def main():
     sub.add_parser("defaults", help="print the complete default JSON configuration")
     sub.add_parser("config", help="validate and print the effective JSON configuration")
     sub.add_parser("cancel", help="remove a held or waiting entry").add_argument("id")
+    for action in ("approve", "revoke"):
+        decision = sub.add_parser(
+            action,
+            allow_abbrev=False,
+            help=f"{action} user consent for one or more held plans",
+        )
+        decision.add_argument("ids", nargs="+", metavar="ID")
+        decision.add_argument(
+            "--revision", type=positive, help="require this revision for every ID"
+        )
+    query = sub.add_parser(
+        "approval", allow_abbrev=False, help="print the current approval ID if approved"
+    )
+    query.add_argument("id")
+    query.add_argument("--revision", type=positive)
+    query.add_argument("--wait", type=positive, default=0, metavar="SECONDS")
     update = sub.add_parser(
         "update", allow_abbrev=False, help="edit your waiting job or held plan"
     )
@@ -649,6 +735,11 @@ def main():
             )
             parser.add_argument("--claim", metavar="ID")
             parser.add_argument(
+                "--approval-id",
+                metavar="TOKEN",
+                help="claim only with this current central approval",
+            )
+            parser.add_argument(
                 "--timeout", type=positive, help="max seconds to wait before starting"
             )
     argv = sys.argv[1:]
@@ -697,7 +788,11 @@ def main():
                 f"{n:2}  {job['id']}  [{priority_of(job)}]  {job['name']}  {revision_label(job)}"
             )
         return
+    if a.action == "approval":
+        return approval(a, p)
     identity = owner()
+    if a.action in ("approve", "revoke"):
+        return decide(a, identity, p)
     if a.action == "update":
         pin = script_pin(a.check_script) if a.check_script else None
         with transaction() as jobs:
@@ -730,6 +825,8 @@ def main():
             p.error("nested runs would deadlock")
         if (claim or a.mode == "quiet") and not a.approved:
             p.error("obtain explicit user approval before passing --approved")
+        if a.approval_id is not None and not claim:
+            p.error("--approval-id requires --claim")
         if claim and (a.name or a.gb or a.minutes or a.label):
             p.error("claim uses the stored name, label, memory and duration")
         processes()  # Fail before joining the queue if process inspection is denied.
@@ -748,6 +845,15 @@ def main():
                 or j["owner"] != identity
             ):
                 p.error("claim requires a matching held plan, mode and owner")
+            # A missing field is a legacy/direct hold. A cleared field requires
+            # renewed consent, including after a failed or interrupted claim.
+            if "approval" in j or a.approval_id is not None:
+                grant = current_approval(j)
+                if not grant or a.approval_id not in (None, grant["id"]):
+                    p.error("no matching central approval, review the hold again")
+                if a.priority and a.priority != priority_of(j):
+                    p.error("update priority before requesting central approval")
+                j["approval"] = None
             original = (
                 priority_of(j),
                 j["min_pct"],

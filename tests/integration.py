@@ -125,6 +125,14 @@ exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin SSH_CONNECTION=fixture /bin
         self.assertIn("[medium] label=batch", status)
         self.assertIn("don't expand $HOME", status)
         self.invoke(
+            self.queue, "approve", "myplan", "--revision", "2", CODEX_THREAD_ID="coordinator"
+        )
+        self.assertIn("approved by coordinator", self.invoke(self.client, "status"))
+        token = self.invoke(self.client, "approval", "myplan", CODEX_THREAD_ID="alpha")
+        self.assertEqual(token, self.invoke(self.queue, "approval", "myplan"))
+        self.invoke(self.client, "revoke", "myplan", CODEX_THREAD_ID="beta")
+        self.invoke(self.queue, "approval", "myplan", expected=1)
+        self.invoke(
             self.client,
             "move",
             "myplan",

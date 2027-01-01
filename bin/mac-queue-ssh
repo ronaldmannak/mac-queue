@@ -38,7 +38,7 @@ if __name__ == "__main__":
         sys.exit("MAC_QUEUE_HOST must be an SSH host alias")
     if len(sys.argv) == 1:
         sys.exit(
-            "usage: mac-queue-ssh {status,config,defaults,hold,run,cancel,move,priority,update} ..."
+            "usage: mac-queue-ssh {status,config,defaults,hold,approve,approval,revoke,run,cancel,move,priority,update} ..."
         )
     os.execvp(
         "ssh", ["ssh", "-o", "BatchMode=yes", "--", alias, remote_command(sys.argv[1:])]

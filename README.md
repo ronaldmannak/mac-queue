@@ -112,6 +112,31 @@ mac-queue run quiet --claim latency --approved -- ./benchmark
 
 Direct quiet runs also require `--approved`. The flag records the caller's assertion of approval. The queue cannot independently verify consent or match a command to free-text plans.
 
+### Approve held plans from another thread
+
+Review the IDs, owners, revisions, plans and prerequisites in `mac-queue status`. Only after the user explicitly approves the listed work, record that decision on the host or via `mac-queue-ssh`. For example, if both plans are at revision 1, use
+
+```sh
+mac-queue approve latency throughput --revision 1
+mac-queue status
+```
+
+The batch succeeds only if every ID is held and matches the optional revision. Approving the same revision again preserves its original approval. Status shows the approving session and time. Approved holds still use no capacity. The owner must check prerequisites and claim each job. The queue cannot wake a sleeping agent.
+
+The owner can check once with `mac-queue approval latency` or wait in the foreground. This example assumes prerequisites have passed. The approval ID ties the claim to the exact decision observed by the owner.
+
+```sh
+if token=$(mac-queue approval latency --revision 1 --wait 600); then
+  mac-queue run quiet --claim latency --approved --approval-id "$token" -- ./benchmark
+fi
+```
+
+`approval` prints the current approval ID and exits 0 on success. It exits 1 if approval is pending or the wait times out, and 2 if the hold is missing, claimed, replaced during the wait or at a different revision. Use the same SSH helper for both commands when working remotely.
+
+Use `mac-queue revoke latency` to withdraw an unclaimed approval. Edits to the held plan invalidate it. Only the original owner can claim, and normal admission checks still apply. Existing claims using just `--approved` also consume the current decision. Once a centrally approved hold is revoked, edited or returned after an unsuccessful claim, it needs a fresh `approve`. A claim consumes approval when it enters the queue. Revocation cannot stop waiting or running jobs.
+
+The queue trusts sessions sharing the host account to record actual user decisions. Owner labels and approval IDs serve only to coordinate these sessions.
+
 ## Use a second machine
 
 Configure an SSH alias such as `studio` for the host account, verify the host key and confirm noninteractive authentication works. Install the host wrapper on the Mac and run `./install.sh client` on the laptop. The client only needs `mac-queue-ssh`.
